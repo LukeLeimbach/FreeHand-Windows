@@ -27,6 +27,7 @@ const ICONS = {
   trash: "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3",
   pencil: "M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20zM14 7l3 3",
   copy: "M9 9h10v10H9zM5 15V5h10",
+  download: "M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5",
   rewind: "M4.5 9.5A8 8 0 1 1 6 16.5M4 4.5v5h5",
   branch: "M6 4v10M6 20a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM18 9.5c0 5-6 4-11 7",
   pin: "M9 4h6M10 4v5.5L7 13h10l-3-3.5V4M12 13v7",
@@ -89,7 +90,8 @@ const view = {
   label: "", workDescription: "", filter: "",
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
-  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(),
+  busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
+  assetTimer: null,
 };
 // What only this browser needs to remember (which projects are folded): gone in a private window, and that is fine.
 const recall = (key, fallback) => {
@@ -114,8 +116,9 @@ const readResponse = async (response) => {
 };
 
 async function api(path, body) {
-  const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
-                                              body: JSON.stringify(body) };
+  const headers = { ...window.freehandAuthHeaders() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const options = body === undefined ? { headers } : { method: "POST", headers, body: JSON.stringify(body) };
   let response;
   try {
     response = await fetch(path, options);
@@ -128,6 +131,78 @@ const GONE = "Freehand's server cannot be reached. Is `freehand web` still runni
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
+const withTicket = (path, ticket) => `${path}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket)}`;
+const authURL = (path) => {
+  if (!view.assetTicket) throw new Error("This conversation has no asset ticket; reopen it.");
+  return withTicket(path, view.assetTicket);
+};
+const scheduleAssetTicket = (id, expiresIn) => {
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  if (!(Number(expiresIn) > 0)) return;
+  view.assetTimer = setTimeout(() => { if (view.session === id) void refreshAssetTicket(id); },
+                               Math.max(250, Number(expiresIn) * 500));
+};
+// The ticket the page holds is given more time, not replaced: the URLs already built with it (an image not loaded
+// yet, the event stream when it reconnects) carry it, and a new one would leave them refused once the old ran out.
+const refreshAssetTicket = async (id) => {
+  const held = view.assetTicket, load = sessionLoad;
+  const current = () => view.session === id && load === sessionLoad;
+  try {
+    const scope = encodeURIComponent(`/api/sessions/${id}/`);
+    const data = await api(`/api/ticket?scope=${scope}&held=${encodeURIComponent(held)}`);
+    if (!current()) return;
+    view.assetTicket = data.ticket;
+    scheduleAssetTicket(id, data.expires_in);
+    // It had run out all the same (the computer slept past it): what the page built with it is refused now, so
+    // the session is loaded again, as it is after a lost connection.
+    if (data.ticket !== held) guard(openSession)(id);
+  } catch {
+    if (current()) view.assetTimer = setTimeout(() => { void refreshAssetTicket(id); }, 30000);
+  }
+};
+const exportSession = async (id, format = "") => {
+  try {
+    const blob = await fetchBlob(`/api/sessions/${id}/export${format ? `?format=${format}` : ""}`);
+    saveBlob(blob, `freehand-${id}.${format || "html"}`);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const downloadFile = async (sid, path, name) => {
+  try {
+    saveBlob(await fetchBlob(`/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`), name);
+  } catch (err) {
+    notice(err.message);
+  }
+};
+const fetchBlob = async (path) => {
+  let response;
+  try {
+    response = await fetch(path, { headers: window.freehandAuthHeaders() });
+  } catch {
+    throw Object.assign(new Error(GONE), { code: "gone" });
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(data.error || `The server answered ${response.status}.`), data,
+                          { httpStatus: response.status });
+  }
+  return response.blob();
+};
+const saveURL = (url, name) => {
+  const a = el("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+};
+const saveBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  saveURL(url, name);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+};
 const locationBody = () => view.cwd === null ? { project: null } : { cwd: view.cwd };
 const withCwd = (path) => view.cwd === undefined ? path
   : `${path}${path.includes("?") ? "&" : "?"}${view.cwd === null ? "no_project=1"
@@ -138,7 +213,8 @@ const withCwd = (path) => view.cwd === undefined ? path
 const fetchConnectionModels = async (id) => {
   let response;
   try {
-    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`));
+    response = await fetch(withCwd(`/api/models?connection=${encodeURIComponent(id)}`),
+                           { headers: window.freehandAuthHeaders() });
   } catch {
     throw Object.assign(new Error(GONE), { code: "gone" });
   }
@@ -340,7 +416,7 @@ function applyTheme(theme = "dark") {
   else delete document.documentElement.dataset.theme;
 }
 
-// A small menu next to what was clicked: [label, action, cls] rows, "-" for a rule, a bare string for a heading.
+// Menu rows: [label, action, cls, shortcut], "-" for a rule, a bare string for a heading.
 function closeMenus() {
   document.querySelectorAll(".pop").forEach((p) => { if (p._cleanup) p._cleanup(); p.remove(); });
   document.querySelectorAll("[data-menu].open").forEach((b) => b.classList.remove("open"));
@@ -374,7 +450,7 @@ function leaveMenu() {
 function watchMenu(pop, anchor) {
   const away = (event) => {
     const trigger = event.target.closest?.("[data-menu]");
-    if (pop.contains(event.target) || anchor.contains(event.target) || (trigger && sameMenu(trigger))) return;
+    if (pop.contains(event.target) || anchor?.contains(event.target) || (trigger && sameMenu(trigger))) return;
     closeMenus();
   };
   const resized = () => {
@@ -396,8 +472,8 @@ function growFrom(pop, box, left, below) {
   pop.style.transformOrigin = `${Math.round(x)}px ${below ? "top" : "bottom"}`;
 }
 
-function popMenu(anchor, rows, cls = "") {
-  if (toggleMenuClosed(anchor)) return;
+function popMenu(anchor, rows, cls = "", point = null) {
+  if (!point && toggleMenuClosed(anchor)) return;
   closeMenus();
   view.menuFrom = anchor;
   anchor.setAttribute("aria-expanded", "true");
@@ -406,11 +482,15 @@ function popMenu(anchor, rows, cls = "") {
   for (const row of rows) {
     if (row === "-") { pop.append(el("hr")); continue; }
     if (typeof row === "string") { pop.append(el("div", "sub", row)); continue; }
-    const [label, action, cls] = row;
+    const [label, action, cls, shortcut] = row;
     const button = el("button", cls || "");
     button.append(label);
+    if (shortcut) button.append(el("kbd", "", shortcut));
     button.type = "button";
-    button.addEventListener("click", () => { closeMenus(); action(); });
+    button.addEventListener("click", () => {
+      if (point) leaveMenu(); else closeMenus();
+      action();
+    });
     pop.append(button);
   }
   pop.tabIndex = -1;
@@ -439,15 +519,23 @@ function popMenu(anchor, rows, cls = "") {
       items[next]?.focus();
     }
   });
-  document.body.append(pop);
+  // A context menu must live inside its modal; the rest of the page is inert.
+  const parent = point && anchor.closest("dialog");
+  (parent || document.body).append(pop);
   setTimeout(() => { if (pop.isConnected) pop.focus({ preventScroll: true }); });
+  watchMenu(pop, point ? null : anchor);
+  if (point) {
+    pop.style.left = `${Math.max(8, Math.min(point.clientX, innerWidth - pop.offsetWidth - 8))}px`;
+    pop.style.top = `${Math.max(8, Math.min(point.clientY, innerHeight - pop.offsetHeight - 8))}px`;
+    pop.style.transformOrigin = "top left";
+    return pop;
+  }
   const box = anchor.getBoundingClientRect();
   const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
   const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
   pop.style.left = `${left}px`;
   pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
   growFrom(pop, box, left, below);
-  watchMenu(pop, anchor);
   return pop;
 }
 
@@ -460,7 +548,7 @@ function dismissOnOutside(box, done) {
   const outside = (event) => {
     if (!box.open || [...document.querySelectorAll("dialog[open]")].at(-1) !== box) return false;
     if (box.classList.contains("picture")) {
-      return !event.target.closest("img,button,a,input,select,textarea,.picture-controls");
+      return !event.target.closest("img,button,a,input,select,textarea,.picture-controls,.pop");
     }
     if (event.target !== box) return false;
     const r = box.getBoundingClientRect();
@@ -1153,15 +1241,14 @@ function sentFileList(files, remove) {
   }
   return list;
 }
+// The server supplies this text for the model when only images were sent.
+const IMAGE_ONLY_TEXT = "(see the image)";
 function userNode(ev) {
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
   const message = splitMessageFiles(ev.text);
-  if (message.files.length) {
-    node.classList.add("has-files");
-    node.append(sentFileList(message.files));
-  }
-  if (message.text) node.append(el("span", "text", message.text));
+  const hasImages = ev.pics?.length || ev.pictures?.length || ev.images;
+  if (message.files.length || hasImages) node.classList.add("has-attachments");
   if (ev.pics && ev.pics.length) {
     const pics = el("div", "pics");
     for (const url of ev.pics) { const img = el("img"); img.src = url; img.alt = "attached image"; pics.append(img); }
@@ -1171,7 +1258,7 @@ function userNode(ev) {
     const pics = el("div", "pics");
     for (const name of ev.pictures) {
       const img = el("img");
-      img.src = `/api/sessions/${view.session}/images/${name}`;
+      img.src = authURL(`/api/sessions/${view.session}/images/${name}`);
       img.alt = "attached image";
       img.loading = "lazy";
       pics.append(img);
@@ -1180,6 +1267,10 @@ function userNode(ev) {
     node.append(pics);
   } else if (ev.images) {
     node.append(el("span", "tag", cap(plural(ev.images, "image")) + " attached"));
+  }
+  if (message.files.length) node.append(sentFileList(message.files));
+  if (message.text && !(hasImages && ev.text === IMAGE_ONLY_TEXT)) {
+    node.append(el("span", "text", message.text));
   }
   // under the message, when the pointer is over it: copy it, or rewind to before it
   const actions = el("div", "acts");
@@ -1227,14 +1318,7 @@ async function fileMenu(anchor, sid, path, extra = []) {
       [info.reveal_label, () => fileAction(sid, path, "reveal")],
       ...extra,
       "-",
-      ["Download", () => {
-        const a = el("a");
-        a.href = `/api/sessions/${sid}/download?path=${encodeURIComponent(path)}`;
-        a.download = info.name;
-        document.body.append(a);
-        a.click();
-        a.remove();
-      }],
+      ["Download", () => { void downloadFile(sid, path, info.name); }],
       ["Copy path", () => copy(info.path, "file path copied")],
     ]);
   } catch (err) { toast(err.message); }
@@ -1253,19 +1337,51 @@ function fileClick(event) {
 
 // Every image entry point shares the same fitted, zoomable viewer; documents keep their side-panel tabs.
 const isImagePath = (path) => /\.(png|jpe?g|gif|webp)$/i.test(path);
+// Pictures shown together are stepped through together: one message's attachments, the composer's, one reply's.
+const PICTURES = ".pics > img, .image-preview > img, img.md-img[src]";
 function viewPicture(event) {
   const source = event.target.closest(".image-preview")?.querySelector("img")
     || (event.target.tagName === "IMG" ? event.target : null);
-  if (source) showPicture(source.currentSrc || source.src, source.alt);
+  if (!source) return;
+  let shown = [...(source.closest(".pics, #thumbs, .say")?.querySelectorAll(PICTURES) || [])];
+  if (!shown.includes(source)) shown = [source];
+  showPictures(shown.map((img) => ({ url: img.currentSrc || img.src, title: img.alt, path: img.dataset.path })),
+               shown.indexOf(source));
 }
 
-function showPicture(url, title) {
+async function copyPicture(img) {
+  try {
+    // Use the decoded image, not its scaled or cropped viewport. ClipboardItem accepts PNG across browsers.
+    const canvas = el("canvas");
+    canvas.width = img.naturalWidth;
+    canvas.height = img.naturalHeight;
+    canvas.getContext("2d").drawImage(img, 0, 0);
+    const png = new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    toast("Image copied");
+  } catch { toast("Could not reach the clipboard"); }
+}
+
+async function savePicture({ url, title, path }) {
+  const name = path ? path.split(/[\\/]/).pop() : title;
+  const filename = isImagePath(name) ? name : "image";
+  // Attachments already have a download URL. Keep session tickets out of the download history.
+  if (/^(blob|data):/.test(url)) { saveURL(url, filename); return; }
+  try { saveBlob(await fetchBlob(url), filename); }
+  catch { toast("Could not save this image."); }
+}
+
+const showPicture = (url, title, path) => showPictures([{ url, title, path }], 0);
+function showPictures(pictures, at) {
   let cleanup = () => {};
+  const sid = view.session;
   return openDialog((box, done) => {
     box.setAttribute("aria-label", "Image preview");
     const header = el("div", "picture-header");
-    const name = el("span", "picture-name file-name", title);
-    name.title = title;
+    const heading = el("div", "picture-title");
+    const name = el("span", "picture-name file-name");
+    const count = el("span", "picture-count");
+    heading.append(name);
     const controls = el("div", "picture-controls");
     const button = (cls, text, label, action) => {
       const b = el("button", `picture-control ${cls}`, text);
@@ -1282,24 +1398,37 @@ function showPicture(url, title) {
     const actual = button("picture-actual", "100%", "Actual size", () => zoom(1));
     const fit = button("picture-fit", "Fit", "Fit to window", () => { fitted = true; x = y = 0; paint(); });
     controls.append(less, percent, more, actual, fit);
+    const actions = el("div", "picture-actions");
+    const copyImage = button("icon picture-copy", "", "Copy image", () => copyPicture(img));
+    const save = button("icon picture-save", "", "Download image", () => savePicture(pictures[at]));
+    copyImage.append(icon("copy"));
+    save.append(icon("download"));
+    actions.append(copyImage, save);
     const close = button("icon picture-close", "", "Close", () => done(null));
     close.append(icon("close"));
-    header.append(name, controls, close);
+    header.append(heading, controls, actions, close);
     const stage = el("div", "picture-stage");
     stage.title = "Scroll to zoom · Drag to pan · Double-click to fit";
-    const img = el("img");
-    img.alt = title;
-    img.draggable = false;
-    stage.append(img);
     box.append(header, stage);
+    const step = (cls, glyph, label, by) => {
+      const b = button(`icon picture-step ${cls}`, "", label, () => show(at + by));
+      b.append(icon(glyph));
+      return b;
+    };
+    const earlier = step("picture-previous", "back", "Previous image", -1);
+    const later = step("picture-next", "chev", "Next image", 1);
+    if (pictures.length > 1) { heading.append(count); box.append(earlier, later); }
 
-    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false;
+    let img = null;
+    let scale = 1, x = 0, y = 0, fitted = true, loaded = false, alive = true, pinched = false, swipe = null;
     const pointers = new Map();
+    // The picture follows the finger toward a neighbour; past either end there is none, so it only gives a little.
+    const pull = () => !swipe ? 0 : pictures[at - Math.sign(swipe.dx)] ? swipe.dx : swipe.dx / 3;
     const fitScale = () => Math.min(1, stage.clientWidth / img.naturalWidth, stage.clientHeight / img.naturalHeight);
     const minScale = () => Math.min(.05, fitScale());
     const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
     const paint = () => {
-      for (const b of [less, more, actual, fit]) b.disabled = !loaded;
+      for (const b of [less, more, actual, fit, copyImage, save]) b.disabled = !loaded;
       if (!loaded || !alive || !stage.clientWidth || !stage.clientHeight) return;
       if (fitted) scale = fitScale();
       const width = img.naturalWidth * scale, height = img.naturalHeight * scale;
@@ -1309,7 +1438,7 @@ function showPicture(url, title) {
       img.style.maxWidth = img.style.maxHeight = "none";
       img.style.width = `${width}px`;
       img.style.height = `${height}px`;
-      img.style.transform = `translate(${x}px, ${y}px)`;
+      img.style.transform = `translate(${x + pull()}px, ${y}px)`;
       stage.classList.toggle("pannable", maxX > 0 || maxY > 0);
       percent.textContent = `${Math.max(1, Math.round(scale * 100))}%`;
       less.disabled = scale <= minScale();
@@ -1344,10 +1473,14 @@ function showPicture(url, title) {
       return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, distance: Math.hypot(a.x - b.x, a.y - b.y) };
     };
     stage.addEventListener("pointerdown", (event) => {
-      if (!loaded || event.button !== 0 || (event.pointerType !== "touch" && !stage.classList.contains("pannable"))) {
-        return;
-      }
+      const touch = event.pointerType === "touch", pannable = stage.classList.contains("pannable");
+      // A finger can still swipe past a picture that is loading or failed to; a mouse has the keys and buttons.
+      if (event.button !== 0 || (touch ? !loaded && pictures.length < 2 : !pannable)) return;
       pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      // One finger on a picture that fits has nothing to pan, so it steps instead. A second finger makes it a pinch.
+      const swiping = touch && pointers.size === 1 && pictures.length > 1 && !pannable;
+      if (swipe && !swiping) { swipe = null; paint(); }
+      if (swiping) swipe = { x: event.clientX, y: event.clientY, dx: 0, dy: 0 };
       stage.setPointerCapture(event.pointerId);
       stage.classList.add("dragging");
       if (pointers.size > 1) { pinched = true; event.stopPropagation(); }
@@ -1359,17 +1492,101 @@ function showPicture(url, title) {
       const after = gesture(), dx = after.x - before.x, dy = after.y - before.y;
       if (pointers.size > 1 && before.distance > 0) {
         zoom(scale * after.distance / before.distance, before.x, before.y, dx, dy);
+      } else if (swipe) {
+        swipe.dx = event.clientX - swipe.x; swipe.dy = event.clientY - swipe.y;
+        paint();
       } else { x += dx; y += dy; paint(); }
     });
     const release = (event) => {
       if (!pointers.delete(event.pointerId)) return;
       if (pinched) event.stopPropagation();
       if (!pointers.size) { stage.classList.remove("dragging"); pinched = false; }
+      const swiped = swipe;
+      swipe = null;
+      if (!swiped) return;
+      // A swipe is a deliberate sideways stroke that ends on the screen; a cancelled or short one springs back.
+      const by = event.type === "pointerup" && Math.abs(swiped.dx) >= 48 && Math.abs(swiped.dx) > Math.abs(swiped.dy)
+        ? -Math.sign(swiped.dx) : 0;
+      if (by && pictures[at + by]) show(at + by);
+      else paint();
     };
     for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) stage.addEventListener(type, release);
+    // Browsers already offer an image menu. Electron leaves the right-click to the page.
+    if (desktop) stage.addEventListener("contextmenu", async (event) => {
+      if (!loaded || event.target !== img) return;
+      event.preventDefault();
+      const picture = img, current = pictures[at], { path } = current;
+      const rows = [
+        ["Copy image", () => copyPicture(picture), "", `${MOD}C`],
+        ["Save image as…", () => savePicture(current), "", `${MOD}S`],
+      ];
+      if (sid && path) {
+        try {
+          const info = await api(`/api/sessions/${sid}/file-info?path=${encodeURIComponent(path)}`);
+          rows.push("-");
+          if (info.can_preview) rows.push(["Open in Preview", () => fileAction(sid, path, "preview")]);
+          else if (info.can_open) rows.push(["Open with default app", () => fileAction(sid, path, "open")]);
+          rows.push([info.reveal_label, () => fileAction(sid, path, "reveal")],
+                    ["Copy path", () => copy(info.path, "file path copied")]);
+        } catch { /* The displayed pixels are still copyable if the file is gone. */ }
+      }
+      if (alive && img === picture) {
+        picture.tabIndex = -1;
+        popMenu(picture, rows, "picture-menu", event);
+      }
+    });
+    const show = (next) => {
+      if (next < 0 || next >= pictures.length) return;
+      if (box.querySelector(".picture-menu")) closeMenus();
+      at = next;
+      const { url, title } = pictures[at], held = document.activeElement;
+      name.textContent = name.title = title;
+      count.textContent = `${at + 1} / ${pictures.length}`;
+      earlier.disabled = at === 0;
+      later.disabled = at === pictures.length - 1;
+      // A disabled button swallows the keys pressed on it, so focus moves to the one that still steps.
+      if (held === earlier && earlier.disabled) later.focus();
+      if (held === later && later.disabled) earlier.focus();
+      loaded = false; fitted = true; scale = 1; x = y = 0; swipe = null;
+      pointers.clear();
+      stage.classList.remove("pannable", "dragging");
+      percent.textContent = "—";
+      const picture = img = el("img");
+      picture.alt = title;
+      picture.draggable = false;
+      // A picture stepped past must not answer for the one now shown.
+      picture.addEventListener("load", () => {
+        if (!alive || img !== picture) return;
+        loaded = true; paint();
+      }, { once: true });
+      picture.addEventListener("error", () => {
+        if (alive && img === picture) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
+      }, { once: true });
+      stage.replaceChildren(picture);
+      paint();
+      picture.src = url;
+    };
     box.onkeydown = (event) => {
-      if (composing(event) || event.ctrlKey || event.metaKey || event.altKey || !loaded) return;
-      if (["+", "="].includes(event.key)) zoom(scale * 1.25);
+      if (composing(event) || event.altKey || event.defaultPrevented) return;
+      if (event.ctrlKey || event.metaKey) {
+        const key = event.key.toLowerCase();
+        if (!event.shiftKey && (key === "c" || key === "s")) {
+          event.preventDefault(); event.stopPropagation();
+          if (box.querySelector(".picture-menu")) leaveMenu();
+          if (loaded && !event.repeat) (key === "c" ? copyImage : save).click();
+        }
+        return;
+      }
+      if (box.querySelector(".picture-menu")) {
+        if (event.key === "Escape") { event.preventDefault(); leaveMenu(); }
+        return;
+      }
+      const sideways = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+      // Left and right pan a picture larger than the window; one that fits has nowhere to go but its neighbours,
+      // and those stay reachable past a picture that is still loading or failed to.
+      if (sideways && pictures.length > 1 && !stage.classList.contains("pannable")) show(at + sideways);
+      else if (!loaded) return;
+      else if (["+", "="].includes(event.key)) zoom(scale * 1.25);
       else if (event.key === "-") zoom(scale / 1.25);
       else if (event.key === "0") { fitted = true; x = y = 0; paint(); }
       else if (event.key === "1") zoom(1);
@@ -1380,18 +1597,13 @@ function showPicture(url, title) {
       } else return;
       event.preventDefault(); event.stopPropagation();
     };
-    img.addEventListener("load", () => {
-      if (!alive) return;
-      loaded = true; paint();
-    }, { once: true });
-    img.addEventListener("error", () => {
-      if (alive) stage.replaceChildren(el("p", "picture-error", "Could not load this image."));
-    }, { once: true });
     const resize = new ResizeObserver(paint);
     resize.observe(stage);
-    cleanup = () => { alive = false; resize.disconnect(); pointers.clear(); };
-    paint();
-    img.src = url;
+    cleanup = () => {
+      alive = false; resize.disconnect(); pointers.clear();
+      if (box.querySelector(".picture-menu")) closeMenus();
+    };
+    show(at);
   }, "picture").finally(() => cleanup());
 }
 
@@ -1412,7 +1624,7 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = `/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`;
+    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
   }
 }
 
@@ -1999,7 +2211,7 @@ function previewIcon(name, label, action) {
 function previewFile(sid, path) {
   if (sid !== view.session) return;
   if (isImagePath(path)) {
-    void showPicture(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`, baseName(path));
+    void showPicture(authURL(`/api/sessions/${sid}/file?path=${encodeURIComponent(path)}`), baseName(path), path);
     return;
   }
   drawerRequest++;
@@ -2031,7 +2243,8 @@ function drawFilePreview() {
     tab.panel?.remove();
     activeFile = fileTabs.filter((t) => t.sid === tab.sid).at(-1) || null;
     if (activeFile) drawFilePreview(); else closeDrawer();
-    void showPicture(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(tab.data.path)}`, tab.data.name);
+    const { path, name } = tab.data;
+    void showPicture(authURL(`/api/sessions/${tab.sid}/file?path=${encodeURIComponent(path)}`), name, path);
     return;
   }
   const focusTabs = $("drawer-tools").contains(document.activeElement);
@@ -2138,9 +2351,9 @@ function drawFilePreview() {
         actions.append(open);
       }
       if (tab.info) {
-        const download = el("a", "btn", "Download");
-        download.href = `/api/sessions/${tab.sid}/download?path=${encodeURIComponent(tab.path)}`;
-        download.download = tab.info.name;
+        const download = el("button", "btn", "Download");
+        download.type = "button";
+        download.addEventListener("click", () => { void downloadFile(tab.sid, tab.path, tab.info.name); });
         actions.append(download);
       }
       empty.append(actions);
@@ -2157,7 +2370,7 @@ function drawFilePreview() {
       const frame = el("iframe", "preview-pdf");
       frame.title = tab.data.name;
       // Keep Chromium's native, selectable PDF renderer; its navigation chrome is opt-in, not another nested app.
-      frame.src = `/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`
+      frame.src = authURL(`/api/sessions/${tab.sid}/pdf?path=${encodeURIComponent(tab.path)}`)
         + `#toolbar=${tab.pdfControls ? 1 : 0}&navpanes=0&pagemode=none&view=FitH`;
       panel.classList.add("pdf-document");
       panel.append(frame);
@@ -2531,6 +2744,24 @@ function modelSource(id) {
   return prefix.split(/[-_.]/)[0] || (id.includes("/") ? id.split("/")[0] : "");
 }
 
+// Discovery replaces the list as a whole. Count once per list, never on a filtered subset of its rows.
+const multipleSources = new WeakMap();
+function hasMultipleSources(models) {
+  if (!models?.length) return false;
+  if (!multipleSources.has(models)) {
+    const sources = new Set(models.map((id) => modelSource(id).toLowerCase()).filter(Boolean));
+    multipleSources.set(models, sources.size > 1);
+  }
+  return multipleSources.get(models);
+}
+
+// Search the full origin even when a single source makes the prefix redundant on screen.
+function modelOrigin(id, connection, showPrefix = true) {
+  const prefix = showPrefix ? modelSource(id) : "";
+  return prefix && connection && prefix.toLowerCase() !== connection.toLowerCase()
+    ? `${connection} › ${prefix}` : connection || prefix;
+}
+
 // A model's brand icon before its name: Claude's spark, OpenAI's mark. The server works out which (modelicons.py,
 // from public catalogs, not a list here); names are asked for in one batch and kept for the page's life.
 const modelIcons = new Map();                         // name -> icon ("" for none), once answered
@@ -2639,9 +2870,11 @@ function drawModel() {
   const next = (view.state ? view.state.pending : view.next) || {};
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
+  const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
+  if (source) chip.append(el("span", "source raw", source));
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
-  chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
+  chip.title = [model, source, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
   chip.append(icon("down"));
@@ -2677,6 +2910,7 @@ async function loadOverview(cwd, current = () => true) {
   if (req !== loadOverview.req || !current()) return data;
   noticeFinished(data);
   if (view.cwd !== data.cwd) loadCommands(data.cwd);
+  const previousName = pickerName();
   view.overview = data;
   if (view.next?.model && view.next.models_scope !== data.models_scope) {
     delete view.next.model;                          // a draft's model belongs to the connection it was picked on
@@ -2690,7 +2924,7 @@ async function loadOverview(cwd, current = () => true) {
   if (!view.models) prefetchModels();               // so the model picker opens with its list
   try { localStorage.setItem("freehand.cwd", data.cwd); } catch { /* not kept */ }
   applyTheme(data.theme);
-  if (!view.state) drawModel();
+  if (!view.state || pickerName() !== previousName) drawModel();
   $("about").textContent = "";                        // the version is in Settings, About
   drawSessions();
   return data;
@@ -2825,6 +3059,26 @@ function sessionRow(s, meta) {
   return row;
 }
 
+// When the rows are out of sight, working takes priority over finished but unread, as in Activity.
+function addFoldedDot(label, sessions) {
+  const working = sessions.filter((s) => s.busy).length;
+  const fresh = sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
+  if (!working && !fresh) return;
+  const dot = el("span", "dot " + (working ? "working" : "unread"));
+  if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
+  dot.title = working ? `${plural(working, "conversation")} working`
+    : `${plural(fresh, "conversation")} finished since you last looked`;
+  dot.setAttribute("role", "img");
+  dot.setAttribute("aria-label", dot.title);
+  label.after(dot);
+}
+
+function drawConversationDot() {
+  const label = $("conversations-heading");
+  label.parentElement.querySelector(".dot")?.remove();
+  if (view.sectionsFolded.has("conversations")) addFoldedDot(label, view.overview?.no_project?.sessions || []);
+}
+
 function projectHead(p, open) {
   const head = el("div", "proj-head");
   head.setAttribute("role", "button");
@@ -2852,21 +3106,7 @@ function projectHead(p, open) {
   const mark = icon(open ? "folderOpen" : "folder");
   mark.classList.add("fold-mark");
   head.append(mark, el("span", "name", p.name), tools);
-  // folded, a project still says that a conversation in it is working, or has finished since it was looked at:
-  // its rows, which say so, are out of sight
-  if (!open) {
-    const working = p.sessions.filter((s) => s.busy).length;
-    const fresh = p.sessions.filter((s) => !s.busy && s.id in seen && s.updated > seen[s.id] + 1).length;
-    if (working || fresh) {
-      const dot = el("span", "dot " + (working ? "working" : "unread"));
-      if (working) dot.style.animationDelay = `-${(Date.now() % 5200) / 1000}s`;
-      dot.title = working ? `${plural(working, "conversation")} working`
-        : `${plural(fresh, "conversation")} finished since you last looked`;
-      dot.setAttribute("role", "img");
-      dot.setAttribute("aria-label", dot.title);
-      head.querySelector(".name").after(dot);
-    }
-  }
+  if (!open) addFoldedDot(head.querySelector(".name"), p.sessions);
   const fold = () => {
     if (open) view.folded.add(p.path); else view.folded.delete(p.path);
     keep("folded", [...view.folded]);
@@ -2969,6 +3209,7 @@ function drawSessionLists() {
   }
   for (const s of orderSessions(pinned)) pinnedList.append(sessionRow(s, s.project));
   if (!none) appendSessions(conversations, loose);
+  drawConversationDot();
   for (const p of projects) {
     const open = !view.folded.has(p.path);
     const box = el("section", "proj" + (open ? " open" : "") + (p.path === view.cwd ? " here" : ""));
@@ -3033,6 +3274,7 @@ function setupSection(id) {
     head.setAttribute("aria-expanded", String(!on));
     if (on) view.sectionsFolded.add(id); else view.sectionsFolded.delete(id);
     keep("sectionsFolded", [...view.sectionsFolded]);
+    if (id === "conversations") drawConversationDot();
   };
   const act = () => {
     const where = stuck(id);
@@ -3091,8 +3333,8 @@ function sessionMenu(id, title, flags = {}, anchor = $("more"), extra = []) {
     [flags.archived ? "Unarchive" : "Archive", () => flagSession(id, "archived", !flags.archived)],
     [extra.length ? "More actions…" : "Export…", () => popMenu(anchor, [
       ...extra,
-      ["Export as a web page", () => { location.href = `/api/sessions/${id}/export`; }],
-      ["Export as Markdown", () => { location.href = `/api/sessions/${id}/export?format=md`; }],
+      ["Export as a web page", () => { void exportSession(id); }],
+      ["Export as Markdown", () => { void exportSession(id, "md"); }],
     ])],
     "-",
     ["Delete", () => deleteSession(id, title), "danger"],
@@ -3298,6 +3540,9 @@ let sessionReady = null;
 
 function stopListening() {
   sessionLoad += 1;                                  // even two loads of the same session can finish out of order
+  clearTimeout(view.assetTimer);
+  view.assetTimer = null;
+  view.assetTicket = "";
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
@@ -3312,7 +3557,10 @@ function stopListening() {
 const drafts = (() => { try { return JSON.parse(localStorage.getItem("freehand.drafts") || "{}"); } catch { return {}; } })();
 const draftImages = recall("freehand.draftImages", {}), draftFiles = recall("freehand.draftFiles", {});
 for (const images of Object.values(draftImages)) {
-  for (const image of images) image.url = `data:image/${/\.png$/i.test(image.name) ? "png" : "jpeg"};base64,${image.data}`;
+  for (const image of images) {
+    const mime = image.mime || (/\.png$/i.test(image.name) ? "image/png" : "image/jpeg");
+    image.url = `data:${mime};base64,${image.data}`;
+  }
 }
 const draftKey = () => view.session || `new:${view.cwd || ""}`;
 let draftTimer = 0;
@@ -3417,6 +3665,9 @@ async function openSession(id, carry = false) {
     throw err;
   }
   if (!current()) return false;
+  if (!data.asset_ticket) throw new Error("This page is from a server that does not issue session tickets; reload it.");
+  view.assetTicket = String(data.asset_ticket);
+  scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
     closeDrawer();
     if (carry) {
@@ -3453,7 +3704,7 @@ async function openSession(id, carry = false) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(`/api/sessions/${id}/events`);
+    const stream = new EventSource(authURL(`/api/sessions/${id}/events`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;
@@ -3620,6 +3871,11 @@ function grow() {
   keepDraft();
 }
 
+function revealLastLine() {
+  // Leave the bottom padding visible too, but never pull a mid-draft edit to the end.
+  if (input.selectionStart === input.value.length) input.scrollTop = input.scrollHeight;
+}
+
 // Shift+Enter inside a list: the next line starts with the next marker ("1. " -> "2. ", "- " -> "- "), and on an
 // item left empty it ends the list instead, as text editors do. Returns null outside a list.
 function continueList(text, at) {
@@ -3628,11 +3884,11 @@ function continueList(text, at) {
   const m = /^(\s*)(?:(\d{1,3})([.)])|([-*•]))( +)/.exec(text.slice(start, end));
   if (!m || at < start + m[0].length) return null;
   if (!text.slice(start + m[0].length, end).trim()) {
-    return { text: text.slice(0, start) + text.slice(start + m[0].length), at: start };
+    return { start, end: start + m[0].length, text: "" };
   }
   const marker = m[2] !== undefined ? `${Number(m[2]) + 1}${m[3]}` : m[4];
   const insert = `\n${m[1]}${marker}${m[5]}`;
-  return { text: text.slice(0, at) + insert + text.slice(at), at: at + insert.length };
+  return { start: at, end: at, text: insert };
 }
 
 function drawThumbs() {
@@ -3660,7 +3916,9 @@ function drawThumbs() {
     const figure = el("figure", "image-thumb");
     const preview = el("button", "image-preview");
     preview.type = "button";
-    preview.title = image.name + (image.size ? " · " + fileSize(image.size) : "");
+    const size = image.originalSize > image.size ? `${fileSize(image.originalSize)} → ${fileSize(image.size)}`
+      : image.size ? fileSize(image.size) : "";
+    preview.title = image.name + (size ? " · " + size : "");
     preview.setAttribute("aria-haspopup", "dialog");
     const img = el("img");
     img.src = image.url;
@@ -3760,6 +4018,60 @@ function insertPaths(paths) {
 const attachmentReads = [];
 const pendingAttachments = () => attachmentReads.filter((r) => r.key === draftKey() && !r.error);
 const fileSize = (n) => n < 1000 ? `${n} B` : n < 1e6 ? `${(n / 1000).toFixed(1)} KB` : `${(n / 1e6).toFixed(1)} MB`;
+// Keep the wire payload small even when several Retina screenshots are dropped together. Decode
+// large originals one at a time; the preview, draft and message all use the same prepared bytes.
+let imageWork = Promise.resolve();
+async function fitImage(file, budget) {
+  const url = file.url || URL.createObjectURL(file), image = new Image(), canvas = document.createElement("canvas");
+  try {
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("Could not read this image"));
+      image.src = url;
+    });
+    const w = image.naturalWidth, h = image.naturalHeight;
+    if (w * h > 40e6) throw new Error("Too many pixels · limit 40 MP");
+    const mime = (file.type || file.mime) === "image/jpeg" ? "image/jpeg" : "image/png";
+    let scale = Math.min(1, 4096 / Math.max(w, h));
+    for (let i = 0; i < 8; i++) {
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext("2d");
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const copy = await new Promise(resolve => canvas.toBlob(resolve, mime, 0.9));
+      if (!copy) throw new Error("Could not resize this image");
+      if (copy.size <= budget) return copy;
+      scale *= Math.min(0.9, Math.sqrt(budget / copy.size) * 0.96);
+    }
+    throw new Error("Too large after resizing");
+  } finally {
+    canvas.width = canvas.height = 0;
+    if (!file.url) URL.revokeObjectURL(url);
+  }
+}
+
+const imageBudget = () => view.state?.image_max_bytes || view.overview?.image_max_bytes || 4e6;
+function readImage(file, read, budget = imageBudget()) {
+  // Queue the entire read so a small attachment cannot overtake a screenshot being resized.
+  const task = imageWork.then(() => read.cancelled ? null : imageCopy(file, read, budget));
+  imageWork = task.then(() => {}, () => {});
+  return task;
+}
+
+async function imageCopy(file, read, budget) {
+  const blob = file.size > budget ? await fitImage(file, budget) : file;
+  if (read.cancelled) return;
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1]);
+    reader.onerror = () => reject(new Error("Could not read this image"));
+    reader.readAsDataURL(blob);
+  });
+  if (!read.cancelled) return { name: read.name, size: blob.size, originalSize: file.originalSize || file.size,
+                                mime: blob.type, data, url: URL.createObjectURL(blob) };
+}
+
 function attach(files, asPaths = false) {
   const paths = [], key = draftKey(), texts = view.files, images = view.images;
   // Hold the original draft's arrays, not view: a slow file read must never land in another conversation.
@@ -3795,23 +4107,18 @@ function attach(files, asPaths = false) {
     }
     const read = { key, name: file.name || "image", image };
     attachmentReads.push(read);
-    const limit = image ? 4e6 : TEXT_MAX;
+    const limit = image ? (view.overview?.image_input_max || 20e6) : TEXT_MAX;
     if (file.size > limit) { read.error = `Too large · limit ${fileSize(limit)}`; continue; }
     if (image && images.length + pendingAttachments().filter((r) => r.image).length > 8) {
       read.error = "Eight images at most";
       continue;
     }
-    const promise = text ? file.text() : new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result));
-      reader.onerror = () => reject(new Error("Could not read this image"));
-      reader.readAsDataURL(file);
-    });
+    const promise = text ? file.text() : readImage(file, read);
     promise.then((data) => {
       if (read.cancelled) return;
       if (text && data.includes("\u0000")) throw new Error("Not a text file");
       if (text) texts.push({ name: file.name, size: file.size, text: data });
-      else images.push({ name: read.name, size: file.size, data: data.split(",")[1], url: URL.createObjectURL(file) });
+      else images.push(data);
       draftFiles[key] = texts;
       draftImages[key] = images;
       attachmentReads.splice(attachmentReads.indexOf(read), 1);
@@ -3843,7 +4150,8 @@ async function attachStored(names) {
   drawThumbs();
   for (const read of reads) {
     try {
-      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`);
+      const response = await fetch(`/api/sessions/${sid}/images/${read.name}`,
+                                   { headers: window.freehandAuthHeaders() });
       if (!response.ok) throw new Error("This image could not be read back");
       const blob = await response.blob();
       const data = await new Promise((resolve, reject) => {
@@ -3911,7 +4219,7 @@ function waitingNode(entry) {
     const pics = el("div", "pics");
     for (const image of entry.images) {
       const img = el("img");
-      img.src = image.url || `/api/sessions/${sid}/queued-images/${image.picture}`;
+      img.src = image.url || authURL(`/api/sessions/${sid}/queued-images/${image.picture}`);
       img.alt = image.name;
       pics.append(img);
     }
@@ -3928,7 +4236,8 @@ function waitingNode(entry) {
       // Read attachments before withdrawing: a failed read must leave the message safely in the queue.
       const images = await Promise.all((entry.images || []).map(async (image) => {
         if (image.data) return image;
-        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`);
+        const response = await fetch(`/api/sessions/${sid}/queued-images/${image.picture}`,
+                                     { headers: window.freehandAuthHeaders() });
         if (!response.ok) throw new Error("This image could not be read back");
         const blob = await response.blob();
         const url = await new Promise((resolve, reject) => {
@@ -4005,6 +4314,25 @@ async function send(mode = "steer") {
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough.");
     return;
   }
+  // A model switch or restored draft may have a tighter budget than the initial attachment.
+  const budget = imageBudget(), draft = view.images;
+  if (draft.some(image => image.size > budget)) {
+    view.sending = true;
+    try {
+      for (const [i, image] of draft.entries()) {
+        if (!(image.size > budget)) continue;
+        const copy = await readImage(image, image, budget);
+        if (draft !== view.images || draft[i] !== image) { URL.revokeObjectURL(copy.url); return; }
+        if (image.url.startsWith("blob:")) URL.revokeObjectURL(image.url);
+        draft[i] = copy;
+        drawThumbs();
+      }
+    } catch (error) { notice(error.message); return; }
+    finally { view.sending = false; }
+    if (input.value.trim() !== text || imageBudget() !== budget || attachmentReads.some(r => r.key === draftKey())) {
+      return;
+    }
+  }
   view.sending = true;
   view.sentAt = Date.now();
   const images = view.images, files = view.files;
@@ -4027,7 +4355,7 @@ async function send(mode = "steer") {
       // New services publish the authoritative queue over SSE, including to other tabs. Never add a
       // receipt from a late HTTP acknowledgement: the model may already have consumed that message.
       if (!Array.isArray(view.state?.queued_messages)) {
-        const entry = { text: body.text || "(see the image)", mode, images };
+        const entry = { text: body.text || IMAGE_ONLY_TEXT, mode, images };
         view.waiting.push(waitingNode(entry));
         syncOutbox();
       }
@@ -4079,7 +4407,7 @@ const COMMANDS = [
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
-   () => (view.session ? (location.href = at("export")) : toast("there is no session yet"))],
+   () => (view.session ? void exportSession(view.session) : toast("there is no session yet"))],
   ["/copy", "copy the model's last reply", () => copyLast()],
   ["/pin", "pin this session to the top of its project, or unpin it",
    () => (view.session ? flagSession(view.session, "pinned", !view.state.pinned) : toast("there is no session yet"))],
@@ -4266,6 +4594,7 @@ function prefetchModels() {
       view.models = got.models || [];
       view.modelEfforts = got.efforts || {};
       view.modelsError = null;
+      drawModel();                                  // the chip can now tell whether its prefix distinguishes a source
     })
     .catch((err) => { if (current() && !view.models) view.modelsError = err.message; })
     .finally(() => { if (view.modelsLoading === loading) view.modelsLoading = null; });
@@ -4281,6 +4610,8 @@ const modelNow = () => (view.state ? view.state.pending?.model || view.state.mod
 const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
                       favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
 const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
+  || (view.state || view.overview)?.service || "";
 const modelLists = (kind) => {
   const all = recall(MODEL_LISTS[kind][0], {});
   return all && typeof all === "object" && !Array.isArray(all) ? all : {};
@@ -4368,8 +4699,8 @@ function pickModelAndEffort() {
   pop.setAttribute("aria-label", "Model and reasoning effort");
   const search = el("input");
   search.type = "search";
-  search.placeholder = "Search models";
-  search.setAttribute("aria-label", "Search models");
+  search.placeholder = "Search models, connections or sources";
+  search.setAttribute("aria-label", search.placeholder);
   search.autocomplete = "off";
   // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
   // switches the default connection, so the active row is named for assistive technology.
@@ -4385,7 +4716,7 @@ function pickModelAndEffort() {
   groups.id = "model-groups";
   let shown = [], at = -1, lastQuery = null, seq = 0;
   let groupOrder = [];                                // the other saved connections, in the overview's order
-  let mainName = "";                                  // the default connection's name, once groups are shown
+  let mainName = pickerName();
   const groupData = new Map();                        // connection id -> what its group shows, once it answered
   // a star on each model, as bookmarks have it: on the row under the pointer, and kept in sight once starred.
   // From the keyboard, Mod-D stars the highlighted one.
@@ -4431,8 +4762,13 @@ function pickModelAndEffort() {
     if (connection) button.dataset.connection = connection.id;
     button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));        // by the name, so the sources stay in one column
-    const source = listed ? modelSource(name) : "";
-    if (source) button.append(el("span", "source", source));
+    const models = connection ? groupData.get(connection.id).models : view.models;
+    const source = listed ? modelOrigin(name, connection?.name || mainName, hasMultipleSources(models)) : "";
+    if (source) {
+      const label = el("span", "source raw", source);
+      label.title = source;
+      button.append(label);
+    }
     button.title = name;
     if (listed) {                                     // a name only typed is not one to keep
       const starred = starredOn(connection).has(name);
@@ -4460,7 +4796,8 @@ function pickModelAndEffort() {
     // query, otherwise the default connection's current model.
     const queryChanged = lastQuery !== q;
     const prev = !queryChanged && at >= 0 && at < shown.length ? shown[at] : null;
-    const matches = (name) => `${name} ${modelLabel(name)}`.toLowerCase().includes(q);
+    const matches = (name, service) => !q || `${name} ${modelLabel(name)}`.toLowerCase().includes(q)
+      || modelOrigin(name, service).toLowerCase().includes(q);
     list.replaceChildren();
     const available = new Set(view.models || []);
     // Where discovery is unavailable, the configured model and explicitly typed names still work, not global history.
@@ -4470,15 +4807,24 @@ function pickModelAndEffort() {
     // With other connections' groups below, this list is one more group: named for its connection and ordered
     // like the others, as Favorites/Recent/All models headings would read as every connection's.
     const grouped = groupOrder.length > 0;
-    if (grouped) {
+    shown = ordered(null, available).filter((name) => matches(name, mainName))
+      .map((name) => ({ name, connection: null }));
+    // Searching another connection or prefix should highlight its models, not offer the source as a custom ID.
+    if (typed && !shown.length) {
+      const sourceMatch = groupOrder.some(({ id, name }) => {
+        const data = groupData.get(id);
+        if (name.toLowerCase().includes(q)) return true;
+        const models = data.models?.length ? data.models : data.current ? [data.current] : [];
+        return models.some((model) => modelOrigin(model, name).toLowerCase().includes(q));
+      });
+      if (!sourceMatch) shown.push({ name: typed, connection: null });
+    }
+    if (grouped && (shown.length || !q)) {
       const heading = el("h3", "model-heading");
       heading.append(mainName, " · ", el("span", "", "Default"));
       list.append(heading);
     }
     if (!view.models) list.append(el("p", "empty", view.modelsError || "Loading models…"));
-    shown = ordered(null, available).filter(matches).map((name) => ({ name, connection: null }));
-    if (typed && !shown.length) shown.push({ name: typed, connection: null });
-    // A deliberate custom ID, never an advertised service model, still applies to the default connection.
     let section = "";
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
@@ -4510,7 +4856,7 @@ function pickModelAndEffort() {
       } else {
         const listed = new Set(data.models);
         if (!listed.size && data.current) listed.add(data.current);
-        group.append(...ordered(connection, listed).filter(matches).map((name) => {
+        group.append(...ordered(connection, listed).filter((name) => matches(name, connection.name)).map((name) => {
           const index = shown.length;
           shown.push({ name, connection });
           return modelRow(name, listed.has(name), connection, index);
@@ -4545,7 +4891,7 @@ function pickModelAndEffort() {
     lastQuery = q;
     mark();
   };
-  search.addEventListener("input", draw);
+  search.addEventListener("input", () => { draw(); place(); });
   search.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -4592,12 +4938,16 @@ function pickModelAndEffort() {
       // load and answers only fill the reserved space.
       const fixed = pop.offsetHeight - list.offsetHeight - groups.offsetHeight;
       const budget = room - fixed;
-      groups.style.height = `${Math.max(0, Math.min(220, budget - 120))}px`;
+      groups.style.maxHeight = `${Math.max(0, Math.min(220, budget - 120))}px`;
+      // Once discovery has settled a filter need not leave a blank pane below its matches.
+      const filtering = search.value.trim() && groupOrder.every(({ id }) => groupData.get(id).state !== "loading");
+      groups.style.height = filtering ? "auto" : groups.style.maxHeight;
       list.style.maxHeight = `${Math.max(120, Math.min(340, budget - groups.offsetHeight))}px`;
     } else {
       list.style.maxHeight = `${Math.max(120, Math.min(340, room - (pop.offsetHeight - list.offsetHeight)))}px`;
     }
-    const below = box.bottom + 6 + pop.offsetHeight < innerHeight;
+    // A shorter result list should not jump across the composer while typing.
+    const below = innerHeight - box.bottom > box.top && box.bottom + 6 + pop.offsetHeight < innerHeight;
     const left = Math.min(Math.max(box.right - pop.offsetWidth, 8), innerWidth - pop.offsetWidth - 8);
     pop.style.left = `${left}px`;
     pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
@@ -4639,7 +4989,7 @@ function pickModelAndEffort() {
       // "current" profile included); only the active one is already the default list above.
       const others = (overview.items || []).filter((item) => item.id !== overview.active);
       if (!others.length) return;                     // one connection: the panel is exactly as before
-      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || "";
+      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || mainName;
       groupOrder = others;
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists
@@ -5150,7 +5500,7 @@ const tryAgain = guard(async (n, text) => {
   drawHistory(done.history);
   setState(done.state);
   const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => `/api/sessions/${view.session}/images/${name}`) : null;
+  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
   const sentState = view.state;
   try {
     await api(at("message"), { text, pictures });
@@ -5741,11 +6091,12 @@ if (desktop) document.documentElement.classList.add("desktop", desktop.platform 
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
 $("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
-input.addEventListener("input", () => {
+input.addEventListener("input", (event) => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();
   backlog.at = -1;
   grow();
+  if (event.inputType === "insertLineBreak") revealLastLine();
   suggest();
 });
 input.addEventListener("keydown", (event) => {
@@ -5780,11 +6131,13 @@ input.addEventListener("keydown", (event) => {
     const next = continueList(input.value, input.selectionStart);
     if (!next) return;
     event.preventDefault();
-    // Through the editing command, so Cmd+Z takes the marker back; setRangeText where that is not available.
-    input.setSelectionRange(0, input.value.length);
-    if (!document.execCommand("insertText", false, next.text)) input.setRangeText(next.text, 0, input.value.length);
-    input.setSelectionRange(next.at, next.at);
-    grow();
+    // Replacing the whole draft resets its scroll position. Edit just the marker, keeping native undo.
+    input.setSelectionRange(next.start, next.end);
+    if (!document.execCommand(next.text ? "insertText" : "delete", false, next.text)) {
+      input.setRangeText(next.text, next.start, next.end, "end");
+      grow();
+    }
+    revealLastLine();
   }
 });
 input.addEventListener("paste", (event) => {
