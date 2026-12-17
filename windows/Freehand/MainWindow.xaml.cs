@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,6 +21,7 @@ public partial class MainWindow : Window
     readonly Dictionary<Guid, string> drafts = [];
     Conversation current = new();
     bool busy;
+    int missingChanges;
 
     public MainWindow()
     {
@@ -28,7 +30,7 @@ public partial class MainWindow : Window
         catch (Exception e) { Alert("Could not read local history. " + e.Message); }
         Chats.ItemsSource = chats;
         ShowChat(current);
-        Loaded += (_, _) => Input.Focus();
+        Loaded += async (_, _) => { Input.Focus(); await CheckForUpdates(); };
     }
 
     void ShowChat(Conversation chat)
@@ -55,6 +57,7 @@ public partial class MainWindow : Window
         Placeholder.Visibility = Input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         Send.IsEnabled = !busy && !string.IsNullOrWhiteSpace(Input.Text);
         Chats.IsEnabled = NewButton.IsEnabled = Project.IsEnabled = !busy;
+        Update.IsEnabled = !busy;
         Input.IsReadOnly = busy;
     }
 
@@ -119,6 +122,35 @@ public partial class MainWindow : Window
             Log.ScrollToEnd();
             Input.Focus();
         }
+    }
+
+    async Task CheckForUpdates()
+    {
+        Update.Content = "Checking for updates…";
+        Update.ToolTip = null;
+        Update.IsEnabled = false;
+        try
+        {
+            missingChanges = await Updater.MissingChanges();
+            Update.Content = missingChanges == 0 ? "Up to date" : $"Update available ({missingChanges} new)";
+        }
+        catch (Exception e)
+        {
+            missingChanges = 0;
+            Update.Content = "Could not check for updates";
+            Update.ToolTip = e.Message;
+        }
+        Update.IsEnabled = !busy;
+    }
+
+    async void UpdateApp(object sender, RoutedEventArgs e)
+    {
+        if (missingChanges == 0) { await CheckForUpdates(); return; }
+        if (MessageBox.Show(this, "Freehand will close, update and open again. The new version is tested first; " +
+            "if anything fails, you keep this one.", "Update Freehand", MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+        try { Updater.Start(); }
+        catch (Exception ex) { Alert("Could not start the update. " + ex.Message); return; }
+        Close();
     }
 
     void InputChanged(object sender, TextChangedEventArgs e) { if (IsLoaded) UpdateControls(); }

@@ -14,6 +14,8 @@
             <TextBlock Text="＋  New conversation" FontWeight="SemiBold"/></DockPanel></Button>
           <TextBlock Text="Conversations" Foreground="{StaticResource Muted}" FontSize="12" Margin="8,24,0,6"/>
         </StackPanel>
+        <Button x:Name="Update" DockPanel.Dock="Bottom" Content="Check for updates" HorizontalContentAlignment="Left"
+                Click="UpdateApp"/>
         <Button DockPanel.Dock="Bottom" Content="ⓘ   Harness setup" HorizontalContentAlignment="Left" Click="Setup"/>
         <ListBox x:Name="Chats" Background="Transparent" BorderThickness="0" DisplayMemberPath="Title"
                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Conversations"

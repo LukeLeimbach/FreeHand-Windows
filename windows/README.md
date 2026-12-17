@@ -33,6 +33,20 @@ dotnet publish windows/Freehand -c Release -o windows/dist
 
 Keep the files in `dist` together. For development, `dotnet run --project windows/Freehand` builds and launches.
 
+## Updates
+
+The app looks for new commits in `microsoft/FreeHand` and in the fork you cloned each time it opens, and shows
+**Update available** in the sidebar. Click it to update the CLI and the app, or run this with the app closed:
+
+```powershell
+.\windows\update.ps1          # -Check only counts the missing commits
+```
+
+The new version is merged, tested and built in a temporary copy first. If it conflicts with the Windows changes, fails
+a test or does not build, the version you have stays installed and the update says why; merge that one by hand.
+Updating needs Git, `uv` and the .NET 10 SDK on `PATH`, and no uncommitted changes in the checkout. It installs from
+this checkout and never pushes.
+
 ## First conversation
 
 Type a message and press **Enter**; **Shift+Enter** adds a line. By default each chat gets its own working folder.

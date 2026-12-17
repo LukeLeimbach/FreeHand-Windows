@@ -5,8 +5,10 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <AssemblyName>Freehand.Windows</AssemblyName>
+    <SourceCheckout Condition="'$(SourceCheckout)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../..'))</SourceCheckout>
   </PropertyGroup>
   <ItemGroup>
+    <AssemblyMetadata Include="SourceCheckout" Value="$(SourceCheckout)" />
     <Resource Include="Assets/*.png" />
     <Resource Include="../../desktop/build/icon.png" Link="Assets/Icon.png" />
   </ItemGroup>
